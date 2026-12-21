@@ -29,6 +29,7 @@ public class SQLStorage implements StorageInterface {
     private static final String QUERY_GET_TIME = "SELECT time FROM " + TABLE_NAME + " WHERE uuid = ?;";
     private static final String QUERY_GET_COOLDOWN = "SELECT cooldown FROM " + TABLE_NAME + " WHERE uuid = ?;";
     private static final String QUERY_GET_NAME = "SELECT name FROM " + TABLE_NAME + " WHERE uuid = ?;";
+    private static final String QUERY_UPDATE_NAME = "UPDATE " + TABLE_NAME + " SET name = ? WHERE uuid = ?;";
     private static final String QUERY_LOAD_ALL = "SELECT uuid, time FROM " + TABLE_NAME + ";";
     private static final String QUERY_LOAD_ALL_COOLDOWNS =
             "SELECT uuid, cooldown FROM " + TABLE_NAME + " WHERE cooldown > 0 OR cooldown = -1;";
@@ -55,6 +56,7 @@ public class SQLStorage implements StorageInterface {
 
     private final Map<UUID, String> nameCache = new ConcurrentHashMap<>();
     private Connection connection;
+    private boolean closed;
 
     @FunctionalInterface
     private interface StatementBinder {
@@ -98,6 +100,10 @@ public class SQLStorage implements StorageInterface {
 
     private Connection getConnection() throws SQLException {
         synchronized (connectionLock) {
+            if (closed) {
+                throw new SQLException("SQL storage is closed.");
+            }
+
             if (connection != null && !connection.isClosed()) {
                 return connection;
             }
@@ -219,6 +225,14 @@ public class SQLStorage implements StorageInterface {
                 statement.setString(1, uuid.toString()));
     }
 
+    public void updatePlayerName(UUID uuid, String name) {
+        nameCache.put(uuid, name);
+        asyncUpdate("updatePlayerName for " + uuid, QUERY_UPDATE_NAME, statement -> {
+            statement.setString(1, name);
+            statement.setString(2, uuid.toString());
+        });
+    }
+
     public void createPlayerIfNotExists(UUID uuid, String name, int flyTime) {
         nameCache.put(uuid, name);
         asyncUpdate("createPlayerIfNotExists for " + uuid, QUERY_INSERT_IGNORE, statement -> {
@@ -247,13 +261,22 @@ public class SQLStorage implements StorageInterface {
 
         try {
             if (!dbExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
-                plugin.getLogger().warning("DB executor did not finish in time — some writes may be lost.");
+                int pendingTasks = dbExecutor.shutdownNow().size();
+                plugin.getLogger().warning(
+                        "DB executor did not finish in time — interrupted it and cancelled " +
+                                pendingTasks + " pending operation(s)."
+                );
             }
         } catch (InterruptedException e) {
+            int pendingTasks = dbExecutor.shutdownNow().size();
+            plugin.getLogger().warning(
+                    "Interrupted while closing SQL storage — cancelled " + pendingTasks + " pending operation(s)."
+            );
             Thread.currentThread().interrupt();
         }
 
         synchronized (connectionLock) {
+            closed = true;
             nameCache.clear();
 
             try {

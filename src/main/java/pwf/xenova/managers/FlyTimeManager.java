@@ -2,6 +2,7 @@ package pwf.xenova.managers;
 
 import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
+import pwf.xenova.storage.SQLStorage;
 import pwf.xenova.storage.StorageInterface;
 import pwf.xenova.utils.MessageFormat;
 import pwf.xenova.PowerFly;
@@ -96,6 +97,9 @@ public class FlyTimeManager {
 
     public void handleJoin(Player player) {
         UUID uuid = player.getUniqueId();
+        if (storage instanceof SQLStorage sqlStorage) {
+            sqlStorage.updatePlayerName(uuid, player.getName());
+        }
         if (flyTimeMap.containsKey(uuid)) return;
 
         int flyTime;
