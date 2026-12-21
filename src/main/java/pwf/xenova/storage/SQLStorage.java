@@ -12,6 +12,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 
 public class SQLStorage implements StorageInterface {
 
@@ -47,7 +49,7 @@ public class SQLStorage implements StorageInterface {
     private static final String QUERY_REMOVE_COOLDOWN = "UPDATE " + TABLE_NAME + " SET cooldown = 0 WHERE uuid = ?;";
 
     private final PowerFly plugin;
-    private final Object connectionLock = new Object();
+    private final ReentrantLock connectionLock = new ReentrantLock();
     private final ExecutorService dbExecutor = Executors.newSingleThreadExecutor(r -> {
         Thread thread = new Thread(r, "PowerFly-DB");
         thread.setDaemon(true);
@@ -56,7 +58,9 @@ public class SQLStorage implements StorageInterface {
 
     private final Map<UUID, String> nameCache = new ConcurrentHashMap<>();
     private Connection connection;
-    private boolean closed;
+    private final AtomicBoolean shutdownStarted = new AtomicBoolean();
+    private volatile boolean shuttingDown;
+    private volatile boolean closed;
 
     @FunctionalInterface
     private interface StatementBinder {
@@ -74,7 +78,10 @@ public class SQLStorage implements StorageInterface {
     }
 
     private void initializeSync() {
-        synchronized (connectionLock) {
+        connectionLock.lock();
+        try {
+            if (shuttingDown || closed) return;
+
             try {
                 File databaseFile = new File(plugin.getDataFolder(), "database.db");
                 connection = DriverManager.getConnection(String.format(DB_URL, databaseFile.getAbsolutePath()));
@@ -95,11 +102,14 @@ public class SQLStorage implements StorageInterface {
                 plugin.getLogger().severe("Failed to connect to SQL: " + e.getMessage());
                 connection = null;
             }
+        } finally {
+            connectionLock.unlock();
         }
     }
 
     private Connection getConnection() throws SQLException {
-        synchronized (connectionLock) {
+        connectionLock.lock();
+        try {
             if (closed) {
                 throw new SQLException("SQL storage is closed.");
             }
@@ -108,26 +118,37 @@ public class SQLStorage implements StorageInterface {
                 return connection;
             }
 
+            if (shuttingDown) {
+                throw new SQLException("SQL storage is shutting down; reconnect skipped.");
+            }
+
             plugin.getLogger().warning("SQL connection was closed — reconnecting...");
             initializeSync();
 
-            if (connection == null || connection.isClosed()) {
+            if (closed || connection == null || connection.isClosed()) {
                 throw new SQLException("Failed to reconnect to the database.");
             }
             return connection;
+        } finally {
+            connectionLock.unlock();
         }
     }
 
     private void asyncUpdate(String operation, String query, StatementBinder binder) {
         try {
             dbExecutor.execute(() -> {
-                synchronized (connectionLock) {
+                connectionLock.lock();
+                try {
                     try (PreparedStatement statement = getConnection().prepareStatement(query)) {
                         binder.bind(statement);
                         statement.executeUpdate();
                     } catch (Exception e) {
-                        plugin.getLogger().severe(operation + " failed: " + e.getMessage());
+                        if (!shuttingDown) {
+                            plugin.getLogger().severe(operation + " failed: " + e.getMessage());
+                        }
                     }
+                } finally {
+                    connectionLock.unlock();
                 }
             });
         } catch (RejectedExecutionException e) {
@@ -136,7 +157,8 @@ public class SQLStorage implements StorageInterface {
     }
 
     private <T> T queryOne(String operation, String query, UUID uuid, ResultReader<T> reader, T fallback) {
-        synchronized (connectionLock) {
+        connectionLock.lock();
+        try {
             try (PreparedStatement statement = getConnection().prepareStatement(query)) {
                 statement.setString(1, uuid.toString());
 
@@ -147,13 +169,16 @@ public class SQLStorage implements StorageInterface {
                 plugin.getLogger().severe(operation + " failed: " + e.getMessage());
                 return fallback;
             }
+        } finally {
+            connectionLock.unlock();
         }
     }
 
     private <T> Map<UUID, T> loadAll(String operation, String query, ResultReader<T> reader) {
         Map<UUID, T> result = new HashMap<>();
 
-        synchronized (connectionLock) {
+        connectionLock.lock();
+        try {
             try (Statement statement = getConnection().createStatement();
                  ResultSet resultSet = statement.executeQuery(query)) {
                 while (resultSet.next()) {
@@ -170,6 +195,8 @@ public class SQLStorage implements StorageInterface {
             } catch (SQLException e) {
                 plugin.getLogger().severe("loadAll" + operation + " failed: " + e.getMessage());
             }
+        } finally {
+            connectionLock.unlock();
         }
 
         return result;
@@ -257,36 +284,85 @@ public class SQLStorage implements StorageInterface {
     }
 
     public void close() {
+        if (!shutdownStarted.compareAndSet(false, true)) return;
+
+        shuttingDown = true;
         dbExecutor.shutdown();
 
+        boolean interrupted = false;
+        boolean terminated = false;
+
         try {
-            if (!dbExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
-                int pendingTasks = dbExecutor.shutdownNow().size();
-                plugin.getLogger().warning(
-                        "DB executor did not finish in time — interrupted it and cancelled " +
-                                pendingTasks + " pending operation(s)."
-                );
-            }
+            terminated = dbExecutor.awaitTermination(10, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
-            int pendingTasks = dbExecutor.shutdownNow().size();
-            plugin.getLogger().warning(
-                    "Interrupted while closing SQL storage — cancelled " + pendingTasks + " pending operation(s)."
-            );
-            Thread.currentThread().interrupt();
+            interrupted = true;
         }
 
-        synchronized (connectionLock) {
-            closed = true;
-            nameCache.clear();
+        if (!terminated) {
+            int pendingTasks = dbExecutor.shutdownNow().size();
+            plugin.getLogger().warning(
+                    "DB executor did not finish in time — interrupted it and cancelled " +
+                            pendingTasks + " pending operation(s)."
+            );
 
             try {
-                if (connection != null && !connection.isClosed()) {
-                    connection.close();
-                    plugin.getLogger().info("SQL connection closed.");
-                }
-            } catch (SQLException e) {
-                plugin.getLogger().severe("Failed to close SQL connection: " + e.getMessage());
+                terminated = dbExecutor.awaitTermination(1, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                interrupted = true;
             }
+        }
+
+        boolean lockAcquired = false;
+        try {
+            lockAcquired = connectionLock.tryLock(1, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            interrupted = true;
+        }
+
+        if (lockAcquired) {
+            try {
+                closeConnectionLocked();
+            } finally {
+                connectionLock.unlock();
+            }
+        } else {
+            plugin.getLogger().warning(
+                    "A database operation is still using the connection. " +
+                            "SQL connection cleanup will run when it releases the lock."
+            );
+            closeConnectionWhenAvailable();
+        }
+
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private void closeConnectionWhenAvailable() {
+        Thread cleanupThread = new Thread(() -> {
+            connectionLock.lock();
+            try {
+                closeConnectionLocked();
+            } finally {
+                connectionLock.unlock();
+            }
+        }, "PowerFly-DB-Cleanup");
+
+        cleanupThread.setDaemon(true);
+        cleanupThread.start();
+    }
+
+    private void closeConnectionLocked() {
+        closed = true;
+        nameCache.clear();
+
+        try {
+            if (connection != null && !connection.isClosed()) {
+                connection.close();
+                plugin.getLogger().info("SQL connection closed.");
+            }
+        } catch (SQLException e) {
+            plugin.getLogger().severe("Failed to close SQL connection: " + e.getMessage());
         }
     }
 
@@ -296,7 +372,8 @@ public class SQLStorage implements StorageInterface {
             return cached;
         }
 
-        synchronized (connectionLock) {
+        connectionLock.lock();
+        try {
             cached = nameCache.get(uuid);
             if (cached != null) {
                 return cached;
@@ -317,6 +394,8 @@ public class SQLStorage implements StorageInterface {
             } catch (SQLException e) {
                 plugin.getLogger().warning("getPlayerName failed for " + uuid + ": " + e.getMessage());
             }
+        } finally {
+            connectionLock.unlock();
         }
 
         return "Unknown";
