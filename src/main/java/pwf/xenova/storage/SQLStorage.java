@@ -9,7 +9,10 @@ import java.sql.*;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
-import java.util.concurrent.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 public class SQLStorage implements StorageInterface {
 
@@ -105,18 +108,6 @@ public class SQLStorage implements StorageInterface {
                 plugin.getLogger().severe("Async DB write failed: " + e.getMessage());
             }
         });
-    }
-
-    private <T> CompletableFuture<T> asyncRead(Callable<T> task) {
-        CompletableFuture<T> future = new CompletableFuture<>();
-        dbExecutor.submit(() -> {
-            try {
-                future.complete(task.call());
-            } catch (Exception e) {
-                future.completeExceptionally(e);
-            }
-        });
-        return future;
     }
 
     public int getFlyTime(UUID uuid) {

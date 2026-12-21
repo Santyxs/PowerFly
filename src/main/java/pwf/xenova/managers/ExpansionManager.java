@@ -2,6 +2,7 @@ package pwf.xenova.managers;
 
 import me.clip.placeholderapi.expansion.PlaceholderExpansion;
 import org.bukkit.entity.Player;
+import pwf.xenova.utils.MessageFormat;
 import org.jetbrains.annotations.NotNull;
 import pwf.xenova.PowerFly;
 
@@ -45,7 +46,7 @@ public class ExpansionManager extends PlaceholderExpansion {
         long total = getTotalSeconds(player);
 
         return switch (identifier.toLowerCase()) {
-            case "flytime"   -> formatTime(total);
+            case "flytime"   -> MessageFormat.formatTime((int) total);
             case "flytime_d" -> formatUnit(total, SECONDS_PER_DAY);
             case "flytime_h" -> formatUnit(total % SECONDS_PER_DAY, SECONDS_PER_HOUR);
             case "flytime_m" -> formatUnit(total % SECONDS_PER_HOUR, SECONDS_PER_MINUTE);
@@ -65,22 +66,4 @@ public class ExpansionManager extends PlaceholderExpansion {
         return String.valueOf(totalSeconds / divisor);
     }
 
-    private String formatTime(long totalSeconds) {
-        if (totalSeconds == -1) return INFINITE;
-        if (totalSeconds <= 0) return "0s";
-
-        long days = totalSeconds / SECONDS_PER_DAY;
-        long hours = (totalSeconds % SECONDS_PER_DAY) / SECONDS_PER_HOUR;
-        long minutes = (totalSeconds % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
-        long seconds = totalSeconds % SECONDS_PER_MINUTE;
-
-        StringBuilder builder = new StringBuilder();
-
-        if (days > 0) builder.append(days).append("d ");
-        if (hours > 0) builder.append(hours).append("h ");
-        if (minutes > 0) builder.append(minutes).append("m ");
-        if (seconds > 0 || builder.isEmpty()) builder.append(seconds).append("s");
-
-        return builder.toString().trim();
-    }
 }
