@@ -1,7 +1,5 @@
 package pwf.xenova.storage;
 
-import org.bukkit.Bukkit;
-import org.bukkit.entity.Player;
 import pwf.xenova.PowerFly;
 
 import java.io.File;
@@ -12,6 +10,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 
 public class SQLStorage implements StorageInterface {
@@ -27,111 +26,159 @@ public class SQLStorage implements StorageInterface {
                     "cooldown INTEGER DEFAULT 0" +
                     ");";
 
-    private static final String QUERY_GET_TIME         = "SELECT time FROM " + TABLE_NAME + " WHERE uuid = ?;";
-    private static final String QUERY_GET_COOLDOWN     = "SELECT cooldown FROM " + TABLE_NAME + " WHERE uuid = ?;";
-    private static final String QUERY_GET_NAME         = "SELECT name FROM " + TABLE_NAME + " WHERE uuid = ?;";
-    private static final String QUERY_LOAD_ALL         = "SELECT uuid, time FROM " + TABLE_NAME + ";";
-    private static final String QUERY_LOAD_ALL_COOLDOWNS = "SELECT uuid, cooldown FROM " + TABLE_NAME + " WHERE cooldown > 0 OR cooldown = -1;";
-    private static final String QUERY_INSERT_IGNORE    =
+    private static final String QUERY_GET_TIME = "SELECT time FROM " + TABLE_NAME + " WHERE uuid = ?;";
+    private static final String QUERY_GET_COOLDOWN = "SELECT cooldown FROM " + TABLE_NAME + " WHERE uuid = ?;";
+    private static final String QUERY_GET_NAME = "SELECT name FROM " + TABLE_NAME + " WHERE uuid = ?;";
+    private static final String QUERY_LOAD_ALL = "SELECT uuid, time FROM " + TABLE_NAME + ";";
+    private static final String QUERY_LOAD_ALL_COOLDOWNS =
+            "SELECT uuid, cooldown FROM " + TABLE_NAME + " WHERE cooldown > 0 OR cooldown = -1;";
+    private static final String QUERY_INSERT_IGNORE =
             "INSERT OR IGNORE INTO " + TABLE_NAME + " (uuid, name, time, cooldown) VALUES (?, ?, ?, 0);";
-    private static final String QUERY_DELETE           = "DELETE FROM " + TABLE_NAME + " WHERE uuid = ?;";
-    private static final String QUERY_SET_TIME         =
+    private static final String QUERY_DELETE = "DELETE FROM " + TABLE_NAME + " WHERE uuid = ?;";
+    private static final String QUERY_SET_TIME =
             "INSERT INTO " + TABLE_NAME + " (uuid, name, time, cooldown) VALUES (?, ?, ?, 0) " +
                     "ON CONFLICT(uuid) DO UPDATE SET name = excluded.name, time = excluded.time;";
-    private static final String QUERY_SET_COOLDOWN     =
+    private static final String QUERY_SET_COOLDOWN =
             "INSERT INTO " + TABLE_NAME + " (uuid, name, time, cooldown) VALUES (?, ?, 0, ?) " +
                     "ON CONFLICT(uuid) DO UPDATE SET name = excluded.name, cooldown = excluded.cooldown;";
-    private static final String QUERY_ADD_TIME         = "UPDATE " + TABLE_NAME + " SET time = time + ? WHERE uuid = ?;";
-    private static final String QUERY_DEL_TIME         = "UPDATE " + TABLE_NAME + " SET time = MAX(time - ?, 0) WHERE uuid = ?;";
-    private static final String QUERY_UPDATE_NAME      = "UPDATE " + TABLE_NAME + " SET name = ? WHERE uuid = ?;";
-    private static final String QUERY_REMOVE_COOLDOWN  = "UPDATE " + TABLE_NAME + " SET cooldown = 0 WHERE uuid = ?;";
+    private static final String QUERY_ADD_TIME = "UPDATE " + TABLE_NAME + " SET time = time + ? WHERE uuid = ?;";
+    private static final String QUERY_DEL_TIME = "UPDATE " + TABLE_NAME + " SET time = MAX(time - ?, 0) WHERE uuid = ?;";
+    private static final String QUERY_REMOVE_COOLDOWN = "UPDATE " + TABLE_NAME + " SET cooldown = 0 WHERE uuid = ?;";
 
     private final PowerFly plugin;
-    private Connection connection;
-
+    private final Object connectionLock = new Object();
     private final ExecutorService dbExecutor = Executors.newSingleThreadExecutor(r -> {
-        Thread t = new Thread(r, "PowerFly-DB");
-        t.setDaemon(true);
-        return t;
+        Thread thread = new Thread(r, "PowerFly-DB");
+        thread.setDaemon(true);
+        return thread;
     });
 
     private final Map<UUID, String> nameCache = new ConcurrentHashMap<>();
+    private Connection connection;
+
+    @FunctionalInterface
+    private interface StatementBinder {
+        void bind(PreparedStatement statement) throws SQLException;
+    }
+
+    @FunctionalInterface
+    private interface ResultReader<T> {
+        T read(ResultSet resultSet) throws SQLException;
+    }
 
     public SQLStorage(PowerFly plugin) {
         this.plugin = plugin;
         initializeSync();
     }
 
-    private synchronized void initializeSync() {
-        try {
-            File databaseFile = new File(plugin.getDataFolder(), "database.db");
-            connection = DriverManager.getConnection(String.format(DB_URL, databaseFile.getAbsolutePath()));
-
-            try (Statement stmt = connection.createStatement()) {
-                stmt.execute("PRAGMA journal_mode=WAL;");
-                stmt.execute("PRAGMA synchronous=NORMAL;");
-            }
-
-            plugin.getLogger().info("Connected to SQL database.");
-            createTables();
-        } catch (Exception e) {
-            plugin.getLogger().severe("Failed to connect to SQL: " + e.getMessage());
-            connection = null;
-        }
-    }
-
-    private synchronized Connection getConnection() throws SQLException {
-        if (connection != null && !connection.isClosed()) return connection;
-
-        plugin.getLogger().warning("SQL connection was closed — reconnecting...");
-        initializeSync();
-
-        if (connection == null || connection.isClosed()) {
-            throw new SQLException("Failed to reconnect to the database.");
-        }
-        return connection;
-    }
-
-    private void createTables() {
-        try (Statement stmt = getConnection().createStatement()) {
-            stmt.execute(CREATE_TABLE);
-        } catch (SQLException e) {
-            plugin.getLogger().severe("Failed to create tables: " + e.getMessage());
-        }
-    }
-
-    private void asyncWrite(Runnable task) {
-        dbExecutor.submit(() -> {
+    private void initializeSync() {
+        synchronized (connectionLock) {
             try {
-                task.run();
+                File databaseFile = new File(plugin.getDataFolder(), "database.db");
+                connection = DriverManager.getConnection(String.format(DB_URL, databaseFile.getAbsolutePath()));
+
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute("PRAGMA journal_mode=WAL;");
+                    statement.execute("PRAGMA synchronous=NORMAL;");
+                }
+
+                plugin.getLogger().info("Connected to SQL database.");
+
+                try (Statement statement = connection.createStatement()) {
+                    statement.execute(CREATE_TABLE);
+                } catch (SQLException e) {
+                    plugin.getLogger().severe("Failed to create tables: " + e.getMessage());
+                }
             } catch (Exception e) {
-                plugin.getLogger().severe("Async DB write failed: " + e.getMessage());
+                plugin.getLogger().severe("Failed to connect to SQL: " + e.getMessage());
+                connection = null;
             }
-        });
+        }
+    }
+
+    private Connection getConnection() throws SQLException {
+        synchronized (connectionLock) {
+            if (connection != null && !connection.isClosed()) {
+                return connection;
+            }
+
+            plugin.getLogger().warning("SQL connection was closed — reconnecting...");
+            initializeSync();
+
+            if (connection == null || connection.isClosed()) {
+                throw new SQLException("Failed to reconnect to the database.");
+            }
+            return connection;
+        }
+    }
+
+    private void asyncUpdate(String operation, String query, StatementBinder binder) {
+        try {
+            dbExecutor.execute(() -> {
+                synchronized (connectionLock) {
+                    try (PreparedStatement statement = getConnection().prepareStatement(query)) {
+                        binder.bind(statement);
+                        statement.executeUpdate();
+                    } catch (Exception e) {
+                        plugin.getLogger().severe(operation + " failed: " + e.getMessage());
+                    }
+                }
+            });
+        } catch (RejectedExecutionException e) {
+            plugin.getLogger().warning(operation + " skipped because the database executor is closed.");
+        }
+    }
+
+    private <T> T queryOne(String operation, String query, UUID uuid, ResultReader<T> reader, T fallback) {
+        synchronized (connectionLock) {
+            try (PreparedStatement statement = getConnection().prepareStatement(query)) {
+                statement.setString(1, uuid.toString());
+
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    return resultSet.next() ? reader.read(resultSet) : fallback;
+                }
+            } catch (SQLException e) {
+                plugin.getLogger().severe(operation + " failed: " + e.getMessage());
+                return fallback;
+            }
+        }
+    }
+
+    private <T> Map<UUID, T> loadAll(String operation, String query, ResultReader<T> reader) {
+        Map<UUID, T> result = new HashMap<>();
+
+        synchronized (connectionLock) {
+            try (Statement statement = getConnection().createStatement();
+                 ResultSet resultSet = statement.executeQuery(query)) {
+                while (resultSet.next()) {
+                    String rawUuid = resultSet.getString("uuid");
+
+                    try {
+                        result.put(UUID.fromString(rawUuid), reader.read(resultSet));
+                    } catch (IllegalArgumentException e) {
+                        plugin.getLogger().warning(
+                                "Invalid UUID while loading " + operation + ", skipping: " + rawUuid
+                        );
+                    }
+                }
+            } catch (SQLException e) {
+                plugin.getLogger().severe("loadAll" + operation + " failed: " + e.getMessage());
+            }
+        }
+
+        return result;
     }
 
     public int getFlyTime(UUID uuid) {
-        try (PreparedStatement ps = getConnection().prepareStatement(QUERY_GET_TIME)) {
-            ps.setString(1, uuid.toString());
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt("time") : 0;
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().severe("getFlyTime failed for " + uuid + ": " + e.getMessage());
-        }
-        return 0;
+        return queryOne("getFlyTime for " + uuid, QUERY_GET_TIME, uuid,
+                resultSet -> resultSet.getInt("time"), 0);
     }
 
     public void setFlyTime(UUID uuid, int time) {
-        asyncWrite(() -> {
-            try (PreparedStatement ps = getConnection().prepareStatement(QUERY_SET_TIME)) {
-                ps.setString(1, uuid.toString());
-                ps.setString(2, getPlayerNameSync(uuid));
-                ps.setInt(3, time);
-                ps.executeUpdate();
-            } catch (SQLException e) {
-                plugin.getLogger().severe("setFlyTime failed for " + uuid + ": " + e.getMessage());
-            }
+        asyncUpdate("setFlyTime for " + uuid, QUERY_SET_TIME, statement -> {
+            statement.setString(1, uuid.toString());
+            statement.setString(2, getPlayerName(uuid));
+            statement.setInt(3, time);
         });
     }
 
@@ -140,127 +187,64 @@ public class SQLStorage implements StorageInterface {
             setFlyTime(uuid, -1);
             return;
         }
-        asyncWrite(() -> {
-            try (PreparedStatement ps = getConnection().prepareStatement(QUERY_ADD_TIME)) {
-                ps.setInt(1, seconds);
-                ps.setString(2, uuid.toString());
-                ps.executeUpdate();
-            } catch (SQLException e) {
-                plugin.getLogger().severe("addFlyTime failed for " + uuid + ": " + e.getMessage());
-            }
+
+        asyncUpdate("addFlyTime for " + uuid, QUERY_ADD_TIME, statement -> {
+            statement.setInt(1, seconds);
+            statement.setString(2, uuid.toString());
         });
     }
 
     public void delFlyTime(UUID uuid, int seconds) {
-        asyncWrite(() -> {
-            try (PreparedStatement ps = getConnection().prepareStatement(QUERY_DEL_TIME)) {
-                ps.setInt(1, seconds);
-                ps.setString(2, uuid.toString());
-                ps.executeUpdate();
-            } catch (SQLException e) {
-                plugin.getLogger().severe("delFlyTime failed for " + uuid + ": " + e.getMessage());
-            }
+        asyncUpdate("delFlyTime for " + uuid, QUERY_DEL_TIME, statement -> {
+            statement.setInt(1, seconds);
+            statement.setString(2, uuid.toString());
         });
     }
 
     public long getCooldown(UUID uuid) {
-        try (PreparedStatement ps = getConnection().prepareStatement(QUERY_GET_COOLDOWN)) {
-            ps.setString(1, uuid.toString());
-            try (ResultSet rs = ps.executeQuery()) {
-                return rs.next() ? rs.getLong("cooldown") : 0L;
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().severe("getCooldown failed for " + uuid + ": " + e.getMessage());
-        }
-        return 0L;
+        return queryOne("getCooldown for " + uuid, QUERY_GET_COOLDOWN, uuid,
+                resultSet -> resultSet.getLong("cooldown"), 0L);
     }
 
     public void setCooldown(UUID uuid, long cooldownUntil) {
-        asyncWrite(() -> {
-            try (PreparedStatement ps = getConnection().prepareStatement(QUERY_SET_COOLDOWN)) {
-                ps.setString(1, uuid.toString());
-                ps.setString(2, getPlayerNameSync(uuid));
-                ps.setLong(3, cooldownUntil);
-                ps.executeUpdate();
-            } catch (SQLException e) {
-                plugin.getLogger().severe("setCooldown failed for " + uuid + ": " + e.getMessage());
-            }
+        asyncUpdate("setCooldown for " + uuid, QUERY_SET_COOLDOWN, statement -> {
+            statement.setString(1, uuid.toString());
+            statement.setString(2, getPlayerName(uuid));
+            statement.setLong(3, cooldownUntil);
         });
     }
 
     public void removeCooldown(UUID uuid) {
-        asyncWrite(() -> {
-            try (PreparedStatement ps = getConnection().prepareStatement(QUERY_REMOVE_COOLDOWN)) {
-                ps.setString(1, uuid.toString());
-                ps.executeUpdate();
-            } catch (SQLException e) {
-                plugin.getLogger().severe("removeCooldown failed for " + uuid + ": " + e.getMessage());
-            }
-        });
+        asyncUpdate("removeCooldown for " + uuid, QUERY_REMOVE_COOLDOWN, statement ->
+                statement.setString(1, uuid.toString()));
     }
 
     public void createPlayerIfNotExists(UUID uuid, String name, int flyTime) {
         nameCache.put(uuid, name);
-        asyncWrite(() -> {
-            try (PreparedStatement ps = getConnection().prepareStatement(QUERY_INSERT_IGNORE)) {
-                ps.setString(1, uuid.toString());
-                ps.setString(2, name);
-                ps.setInt(3, flyTime);
-                ps.executeUpdate();
-            } catch (SQLException e) {
-                plugin.getLogger().severe("createPlayerIfNotExists failed for " + uuid + ": " + e.getMessage());
-            }
+        asyncUpdate("createPlayerIfNotExists for " + uuid, QUERY_INSERT_IGNORE, statement -> {
+            statement.setString(1, uuid.toString());
+            statement.setString(2, name);
+            statement.setInt(3, flyTime);
         });
     }
 
     public void removePlayer(UUID uuid) {
         nameCache.remove(uuid);
-        asyncWrite(() -> {
-            try (PreparedStatement ps = getConnection().prepareStatement(QUERY_DELETE)) {
-                ps.setString(1, uuid.toString());
-                ps.executeUpdate();
-            } catch (SQLException e) {
-                plugin.getLogger().severe("removePlayer failed for " + uuid + ": " + e.getMessage());
-            }
-        });
+        asyncUpdate("removePlayer for " + uuid, QUERY_DELETE, statement ->
+                statement.setString(1, uuid.toString()));
     }
 
     public Map<UUID, Integer> loadAllFlyTimes() {
-        Map<UUID, Integer> map = new HashMap<>();
-        try (Statement stmt = getConnection().createStatement();
-             ResultSet rs = stmt.executeQuery(QUERY_LOAD_ALL)) {
-            while (rs.next()) {
-                try {
-                    map.put(UUID.fromString(rs.getString("uuid")), rs.getInt("time"));
-                } catch (IllegalArgumentException e) {
-                    plugin.getLogger().warning("Invalid UUID in database, skipping: " + rs.getString("uuid"));
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().severe("loadAllFlyTimes failed: " + e.getMessage());
-        }
-        return map;
+        return loadAll("FlyTimes", QUERY_LOAD_ALL, resultSet -> resultSet.getInt("time"));
     }
 
     public Map<UUID, Long> loadAllCooldowns() {
-        Map<UUID, Long> map = new HashMap<>();
-        try (Statement stmt = getConnection().createStatement();
-             ResultSet rs = stmt.executeQuery(QUERY_LOAD_ALL_COOLDOWNS)) {
-            while (rs.next()) {
-                try {
-                    map.put(UUID.fromString(rs.getString("uuid")), rs.getLong("cooldown"));
-                } catch (IllegalArgumentException e) {
-                    plugin.getLogger().warning("Invalid UUID in cooldowns, skipping.");
-                }
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().severe("loadAllCooldowns failed: " + e.getMessage());
-        }
-        return map;
+        return loadAll("Cooldowns", QUERY_LOAD_ALL_COOLDOWNS, resultSet -> resultSet.getLong("cooldown"));
     }
 
     public void close() {
         dbExecutor.shutdown();
+
         try {
             if (!dbExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
                 plugin.getLogger().warning("DB executor did not finish in time — some writes may be lost.");
@@ -269,56 +253,49 @@ public class SQLStorage implements StorageInterface {
             Thread.currentThread().interrupt();
         }
 
-        nameCache.clear();
-        try {
-            if (connection != null && !connection.isClosed()) {
-                connection.close();
-                plugin.getLogger().info("SQL connection closed.");
-            }
-        } catch (SQLException e) {
-            plugin.getLogger().severe("Failed to close SQL connection: " + e.getMessage());
-        }
-    }
+        synchronized (connectionLock) {
+            nameCache.clear();
 
-    public void cachePlayerName(UUID uuid, String name) {
-        nameCache.put(uuid, name);
-        asyncWrite(() -> {
-            try (PreparedStatement ps = getConnection().prepareStatement(QUERY_UPDATE_NAME)) {
-                ps.setString(1, name);
-                ps.setString(2, uuid.toString());
-                ps.executeUpdate();
-            } catch (SQLException e) {
-                plugin.getLogger().warning("cachePlayerName update failed for " + uuid + ": " + e.getMessage());
-            }
-        });
-    }
-
-    public void evictPlayerName(UUID uuid) {
-        nameCache.remove(uuid);
-    }
-
-    private String getPlayerNameSync(UUID uuid) {
-        String cached = nameCache.get(uuid);
-        if (cached != null) return cached;
-
-        Player player = Bukkit.getPlayer(uuid);
-        if (player != null) {
-            nameCache.put(uuid, player.getName());
-            return player.getName();
-        }
-
-        try (PreparedStatement ps = getConnection().prepareStatement(QUERY_GET_NAME)) {
-            ps.setString(1, uuid.toString());
-            try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) {
-                    String name = rs.getString("name");
-                    if (name != null) nameCache.put(uuid, name);
-                    return name != null ? name : "Unknown";
+            try {
+                if (connection != null && !connection.isClosed()) {
+                    connection.close();
+                    plugin.getLogger().info("SQL connection closed.");
                 }
+            } catch (SQLException e) {
+                plugin.getLogger().severe("Failed to close SQL connection: " + e.getMessage());
             }
-        } catch (SQLException e) {
-            plugin.getLogger().warning("getPlayerName failed for " + uuid + ": " + e.getMessage());
         }
+    }
+
+    private String getPlayerName(UUID uuid) {
+        String cached = nameCache.get(uuid);
+        if (cached != null) {
+            return cached;
+        }
+
+        synchronized (connectionLock) {
+            cached = nameCache.get(uuid);
+            if (cached != null) {
+                return cached;
+            }
+
+            try (PreparedStatement statement = getConnection().prepareStatement(QUERY_GET_NAME)) {
+                statement.setString(1, uuid.toString());
+
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    if (resultSet.next()) {
+                        String name = resultSet.getString("name");
+                        if (name != null) {
+                            nameCache.put(uuid, name);
+                            return name;
+                        }
+                    }
+                }
+            } catch (SQLException e) {
+                plugin.getLogger().warning("getPlayerName failed for " + uuid + ": " + e.getMessage());
+            }
+        }
+
         return "Unknown";
     }
 }

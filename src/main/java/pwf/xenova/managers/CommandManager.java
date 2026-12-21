@@ -10,16 +10,10 @@ import java.util.*;
 
 public class CommandManager {
 
-    private static List<String> getPlayerOptions() {
+    private static List<String> getPlayerOptions(boolean includeAll) {
         List<String> options = new ArrayList<>();
-        options.add("all");
-        Bukkit.getOnlinePlayers().forEach(p -> options.add(p.getName()));
-        return options;
-    }
-
-    private static List<String> getOnlinePlayers() {
-        List<String> options = new ArrayList<>();
-        Bukkit.getOnlinePlayers().forEach(p -> options.add(p.getName()));
+        if (includeAll) options.add("all");
+        Bukkit.getOnlinePlayers().forEach(player -> options.add(player.getName()));
         return options;
     }
 
@@ -41,7 +35,7 @@ public class CommandManager {
         flycmd.setExecutor(flyCommand);
         flycmd.setTabCompleter((sender, command, label, args) -> {
             if (args.length == 1) {
-                return StringUtil.copyPartialMatches(args[0], getPlayerOptions(), new ArrayList<>());
+                return StringUtil.copyPartialMatches(args[0], getPlayerOptions(true), new ArrayList<>());
             }
             if (args.length == 2) {
                 return StringUtil.copyPartialMatches(args[1], List.of("on", "off"), new ArrayList<>());
@@ -89,9 +83,9 @@ public class CommandManager {
             if (args.length == 2) {
                 return switch (args[0].toLowerCase()) {
                     case "fly", "addflytime", "delflytime", "setflytime", "setcooldown" ->
-                            StringUtil.copyPartialMatches(args[1], getPlayerOptions(), new ArrayList<>());
+                            StringUtil.copyPartialMatches(args[1], getPlayerOptions(true), new ArrayList<>());
                     case "check" ->
-                            StringUtil.copyPartialMatches(args[1], getOnlinePlayers(), new ArrayList<>());
+                            StringUtil.copyPartialMatches(args[1], getPlayerOptions(false), new ArrayList<>());
                     case "reset" ->
                             StringUtil.copyPartialMatches(args[1], List.of("cooldown", "flytime"), new ArrayList<>());
                     case "buyflytime" ->
@@ -107,7 +101,7 @@ public class CommandManager {
                     case "addflytime", "delflytime", "setflytime", "setcooldown" ->
                             StringUtil.copyPartialMatches(args[2], List.of("60", "300", "600", "3600", "-1"), new ArrayList<>());
                     case "reset" ->
-                            StringUtil.copyPartialMatches(args[2], getPlayerOptions(), new ArrayList<>());
+                            StringUtil.copyPartialMatches(args[2], getPlayerOptions(true), new ArrayList<>());
                     default -> new ArrayList<>();
                 };
             }
