@@ -82,25 +82,38 @@ public class SQLStorage implements StorageInterface {
         try {
             if (shuttingDown || closed) return;
 
+            Connection newConnection = null;
             try {
                 File databaseFile = new File(plugin.getDataFolder(), "database.db");
-                connection = DriverManager.getConnection(String.format(DB_URL, databaseFile.getAbsolutePath()));
+                newConnection = DriverManager.getConnection(
+                        String.format(DB_URL, databaseFile.getAbsolutePath())
+                );
 
-                try (Statement statement = connection.createStatement()) {
+                try (Statement statement = newConnection.createStatement()) {
                     statement.execute("PRAGMA journal_mode=WAL;");
                     statement.execute("PRAGMA synchronous=NORMAL;");
                 }
 
-                plugin.getLogger().info("Connected to SQL database.");
-
-                try (Statement statement = connection.createStatement()) {
+                try (Statement statement = newConnection.createStatement()) {
                     statement.execute(CREATE_TABLE);
                 } catch (SQLException e) {
                     plugin.getLogger().severe("Failed to create tables: " + e.getMessage());
                 }
+
+                connection = newConnection;
+                newConnection = null;
+                plugin.getLogger().info("Connected to SQL database.");
             } catch (Exception e) {
-                plugin.getLogger().severe("Failed to connect to SQL: " + e.getMessage());
+                if (newConnection != null) {
+                    try {
+                        newConnection.close();
+                    } catch (SQLException closeException) {
+                        e.addSuppressed(closeException);
+                    }
+                }
+
                 connection = null;
+                plugin.getLogger().severe("Failed to connect to SQL: " + e.getMessage());
             }
         } finally {
             connectionLock.unlock();
@@ -306,7 +319,12 @@ public class SQLStorage implements StorageInterface {
             );
 
             try {
-                terminated = dbExecutor.awaitTermination(1, TimeUnit.SECONDS);
+                if (!dbExecutor.awaitTermination(1, TimeUnit.SECONDS)) {
+                    plugin.getLogger().warning(
+                            "DB executor is still running after interruption; " +
+                                    "connection cleanup will wait for the active operation."
+                    );
+                }
             } catch (InterruptedException e) {
                 interrupted = true;
             }
